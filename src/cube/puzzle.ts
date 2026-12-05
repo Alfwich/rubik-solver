@@ -1,5 +1,6 @@
 import type { KPattern, KPatternOrbitData } from 'cubing/kpuzzle'
 import { faces, solvedStickers, stickerIndex, stickersPerFace } from './geometry'
+import type { Vec3 } from './geometry'
 import type { FaceTurn } from './turn'
 
 // cubing.js uses Reid order for edges and corners and U, L, F, R, B, D for centers.
@@ -19,7 +20,7 @@ function createOrbitLayout(pieces: string[]) {
       center[1] += y
       center[2] += z
     }
-    return { colors, slots: colors.map((face) => stickerIndex(face, center)) }
+    return { center, colors, slots: colors.map((face) => stickerIndex(face, center)) }
   })
 }
 
@@ -54,7 +55,7 @@ interface SolvableCube {
 
 type CubeValidation = SolvableCube
   | { status: 'solved'; counts: number[] }
-  | { status: 'invalid'; counts: number[]; reason: string }
+  | { status: 'invalid'; counts: number[]; reason: string; cornerCorrection?: -1 | 1 }
 
 function readOrbit(layout: ReturnType<typeof createOrbitLayout>, stickers: Uint8Array): KPatternOrbitData | null {
   const pieces: number[] = []
@@ -106,9 +107,15 @@ export function validateStickers(stickers: Uint8Array): CubeValidation {
   }
 
   const edgeFlips = EDGES.orientation.reduce((sum, value) => sum + value, 0)
-  const cornerTwists = CORNERS.orientation.reduce((sum, value) => sum + value, 0)
-  if (edgeFlips % 2 || cornerTwists % 3 || permutationParity(EDGES.pieces) !== permutationParity(CORNERS.pieces)) {
+  if (edgeFlips % 2 || permutationParity(EDGES.pieces) !== permutationParity(CORNERS.pieces)) {
     return { status: 'invalid', counts, reason: 'This arrangement cannot be reached with legal cube turns.' }
+  }
+  const cornerTwist = CORNERS.orientation.reduce((sum, value) => sum + value, 0) % 3
+  if (cornerTwist !== 0) {
+    return {
+      status: 'invalid', counts, reason: 'A corner twist can make this cube solvable.',
+      cornerCorrection: cornerTwist === 1 ? -1 : 1,
+    }
   }
   return { status: 'solvable', counts, centerColors, orbits: { EDGES, CORNERS } }
 }
@@ -116,6 +123,52 @@ export function validateStickers(stickers: Uint8Array): CubeValidation {
 export interface SolutionFrame {
   move: FaceTurn | null
   stickers: Uint8Array
+}
+
+export interface CornerRepair {
+  corner: string
+  center: Vec3
+  direction: 'clockwise' | 'counterclockwise'
+  destinations: { color: number; from: string; to: string }[]
+  frames: SolutionFrame[]
+}
+
+export const cornerCount = orbitLayouts.CORNERS.length
+
+export async function findCornerTwist(
+  stickers: Uint8Array, correction: -1 | 1, signal: AbortSignal, onProgress: (checked: number) => void,
+): Promise<CornerRepair> {
+  let best: CornerRepair | undefined
+
+  for (const [index, { center, slots, colors }] of orbitLayouts.CORNERS.entries()) {
+    signal.throwIfAborted()
+    const corrected = stickers.slice()
+    const destinations = slots.map((from, slotIndex) => {
+      // The Reid corner slots run counterclockwise around the outward corner axis.
+      const target = (slotIndex - correction + slots.length) % slots.length
+      const color = stickers[from]
+      corrected[slots[target]] = color
+      return { color, from: faces[colors[slotIndex]].letter, to: faces[colors[target]].letter }
+    })
+    const validation = validateStickers(corrected)
+    if (validation.status === 'invalid') throw new Error('A candidate corner correction was still invalid.')
+
+    const frames = validation.status === 'solved'
+      ? [{ move: null, stickers: corrected }]
+      : await solveCube(corrected, validation)
+    signal.throwIfAborted()
+
+    if (!best || frames.length < best.frames.length) {
+      best = {
+        corner: pieceNames.CORNERS[index], center, frames, destinations,
+        direction: correction === 1 ? 'clockwise' : 'counterclockwise',
+      }
+    }
+    onProgress(index + 1)
+  }
+
+  if (!best) throw new Error('No corner correction found.')
+  return best
 }
 
 export async function scrambleCube() {

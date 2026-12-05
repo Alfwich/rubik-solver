@@ -1,6 +1,6 @@
 export type Vec3 = readonly [number, number, number]
 
-interface Face {
+export interface Face {
   letter: string
   color: string
   colorName: string
@@ -67,6 +67,11 @@ function facePoint(face: Face, x: number, y: number, depth: number): Vec3 {
     x * right[1] + y * up[1] + depth * normal[1],
     x * right[2] + y * up[2] + depth * normal[2],
   ]
+}
+
+export function stickerCenter(index: number): Vec3 {
+  const face = faces[Math.floor(index / stickersPerFace)]
+  return facePoint(face, index % 3 - 1, 1 - Math.floor((index % stickersPerFace) / 3), 1)
 }
 
 function unit([x, y, z]: Vec3): Vec3 {

@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { colorCycle, solvedStickers } from './geometry'
-import { scrambleCube, solveCube, validateStickers } from './puzzle'
-import type { SolutionFrame } from './puzzle'
-import { turnElapsed } from './turn'
-import type { TurnAnimation } from './turn'
+import { findCornerTwist, scrambleCube, solveCube, validateStickers } from './puzzle'
+import type { CornerRepair, SolutionFrame } from './puzzle'
+import { turnElapsed, turnStickers } from './turn'
+import type { LayerPose, TurnAnimation, TurnSettlement } from './turn'
 
 interface Playback {
   frames: SolutionFrame[]
@@ -16,12 +16,26 @@ interface Session {
   stickers: Uint8Array
   edited: boolean
   playback: Playback | null
-  pending: 'scramble' | 'solve' | null
+  settlement: TurnSettlement | null
+  pending: 'scramble' | 'solve' | 'corner' | null
+  cornerRepair: CornerRepair | null
+  checkedCorners: number
   error: string | null
 }
 
-const initialSession: Session = { stickers: solvedStickers, edited: false, playback: null, pending: null, error: null }
+const initialSession: Session = {
+  stickers: solvedStickers, edited: false, playback: null, settlement: null, pending: null,
+  cornerRepair: null, checkedCorners: 0, error: null,
+}
 const betweenTurnsMs = 140
+
+function displayedStickers({ playback, stickers }: Session) {
+  return playback?.frames[playback.index].stickers ?? stickers
+}
+
+function canManipulate({ pending, playback, settlement, cornerRepair }: Session) {
+  return !pending && !settlement && !cornerRepair && !playback?.playing && !playback?.animation
+}
 
 function startTurn(playback: Playback, targetIndex: number, now: number): TurnAnimation | null {
   const forward = targetIndex > playback.index
@@ -39,11 +53,16 @@ function startTurn(playback: Playback, targetIndex: number, now: number): TurnAn
 
 export function useCubePlayback(ready: boolean) {
   const [session, setSession] = useState(initialSession)
-  const { edited, playback, pending, error } = session
-  const stickers = playback?.frames[playback.index].stickers ?? session.stickers
+  const cornerRequest = useRef<AbortController | null>(null)
+  const { edited, playback, settlement, pending, cornerRepair, checkedCorners, error } = session
+  const stickers = displayedStickers(session)
   const validation = useMemo(() => validateStickers(stickers), [stickers])
-  const canEdit = ready && !pending && !playback?.playing && !playback?.animation
-  const canSolve = ready && !pending && !playback && validation.status === 'solvable'
+  const canEdit = ready && canManipulate(session)
+  const canSolve = canEdit && !playback && validation.status === 'solvable'
+  const cornerCorrection = validation.status === 'invalid' ? validation.cornerCorrection : undefined
+  const canFindCorner = canEdit && !playback && cornerCorrection !== undefined
+
+  useEffect(() => () => cornerRequest.current?.abort(), [])
 
   useEffect(() => {
     if (!ready || !playback?.playing || playback.animation) return
@@ -72,13 +91,43 @@ export function useCubePlayback(ready: boolean) {
     })
   }, [])
 
+  const finishSettlement = useCallback((settlement: TurnSettlement) => {
+    setSession((current) => {
+      if (current.settlement !== settlement) return current
+      if (!settlement.stickers) return { ...current, settlement: null }
+      return { ...initialSession, stickers: settlement.stickers, edited: current.edited }
+    })
+  }, [])
+
+  function settleLayer(pose: LayerPose) {
+    if (!ready || pose.angle === 0) return
+    const startedAt = performance.now()
+    const angle = Math.abs(pose.angle) >= Math.PI / 4 ? Math.sign(pose.angle) * Math.PI / 2 : 0
+    setSession((current) => {
+      if (!canManipulate(current)) return current
+      const target = { ...pose, angle }
+      const stickers = angle === 0 ? null : turnStickers(displayedStickers(current), target)
+      return {
+        ...current,
+        settlement: {
+          target, stickers, startedAt, fromAngle: pose.angle,
+          duration: 100 + 120 * Math.abs(angle - pose.angle) / (Math.PI / 2),
+        },
+      }
+    })
+  }
+
   async function startScramble() {
     if (!ready || pending === 'scramble') return
+    abandonCornerSearch()
 
     setSession((current) => ({
       ...current,
       error: null,
       pending: 'scramble',
+      cornerRepair: null,
+      checkedCorners: 0,
+      settlement: null,
       playback: current.playback && { ...current.playback, animation: null, playing: false },
     }))
     try {
@@ -92,10 +141,9 @@ export function useCubePlayback(ready: boolean) {
 
   function cycleSticker(index: number) {
     setSession((current) => {
-      const active = current.playback
-      if (!ready || current.pending || active?.playing || active?.animation) return current
+      if (!ready || !canManipulate(current)) return current
 
-      const nextStickers = (active?.frames[active.index].stickers ?? current.stickers).slice()
+      const nextStickers = displayedStickers(current).slice()
       const color = colorCycle.indexOf(nextStickers[index])
       nextStickers[index] = colorCycle[(color + 1) % colorCycle.length]
       return { ...initialSession, stickers: nextStickers, edited: true }
@@ -119,10 +167,62 @@ export function useCubePlayback(ready: boolean) {
     }
   }
 
+  function abandonCornerSearch() {
+    cornerRequest.current?.abort()
+    cornerRequest.current = null
+  }
+
+  async function startCornerSearch() {
+    if (!canFindCorner || cornerCorrection === undefined || cornerRequest.current) return
+
+    const controller = new AbortController()
+    cornerRequest.current = controller
+    setSession((current) => ({ ...current, pending: 'corner', checkedCorners: 0, error: null }))
+
+    function isCurrent(current: Session) {
+      return !controller.signal.aborted && current.pending === 'corner' && current.stickers === stickers
+    }
+
+    try {
+      const repair = await findCornerTwist(stickers, cornerCorrection, controller.signal, (checked) => {
+        setSession((current) => isCurrent(current) ? { ...current, checkedCorners: checked } : current)
+      })
+      setSession((current) => isCurrent(current) ? { ...current, pending: null, cornerRepair: repair } : current)
+    } catch (detail) {
+      if (controller.signal.aborted) return
+      console.error('Corner twist search failed:', detail)
+      setSession((current) => isCurrent(current)
+        ? { ...current, pending: null, error: 'Could not compare the corner twists. Try again.' }
+        : current)
+    } finally {
+      if (cornerRequest.current === controller) cornerRequest.current = null
+    }
+  }
+
+  function cancelCornerTwist() {
+    abandonCornerSearch()
+    setSession((current) => current.pending === 'corner' || current.cornerRepair
+      ? { ...current, pending: null, cornerRepair: null, checkedCorners: 0 }
+      : current)
+  }
+
+  function applyCornerTwist() {
+    setSession((current) => {
+      if (!ready || !current.cornerRepair) return current
+      const { frames } = current.cornerRepair
+      return {
+        ...initialSession,
+        stickers: frames[0].stickers,
+        edited: current.edited,
+        playback: frames.length > 1 ? { frames, index: 0, playing: false, animation: null } : null,
+      }
+    })
+  }
+
   function seek(index: number) {
     setSession((current) => {
       const active = current.playback
-      if (!ready || !active || current.pending) return current
+      if (!ready || !active || current.pending || current.settlement) return current
       if (index === active.index && !active.playing && !active.animation) return current
       return { ...current, playback: { ...active, index, animation: null, playing: false } }
     })
@@ -132,7 +232,7 @@ export function useCubePlayback(ready: boolean) {
     const now = performance.now()
     setSession((current) => {
       const active = current.playback
-      if (!ready || !active || current.pending) return current
+      if (!ready || !active || current.pending || current.settlement) return current
       const targetIndex = active.index + direction
       if (targetIndex < 0 || targetIndex >= active.frames.length) return current
 
@@ -148,7 +248,7 @@ export function useCubePlayback(ready: boolean) {
     const now = performance.now()
     setSession((current) => {
       const active = current.playback
-      if (!ready || !active || current.pending) return current
+      if (!ready || !active || current.pending || current.settlement) return current
       const animation = active.animation
       if (animation) {
         const resume = animation.startedAt === null
@@ -167,7 +267,8 @@ export function useCubePlayback(ready: boolean) {
   }
 
   return {
-    stickers, edited, validation, canEdit, canSolve, playback, pending, error,
-    startScramble, cycleSticker, startSolve, step, seek, togglePlayback, finishTurn,
+    stickers, edited, validation, canEdit, canSolve, playback, settlement, pending, error, cornerRepair, checkedCorners,
+    canFindCorner, startCornerSearch, cancelCornerTwist, applyCornerTwist,
+    startScramble, cycleSticker, startSolve, step, seek, togglePlayback, finishTurn, settleLayer, finishSettlement,
   }
 }

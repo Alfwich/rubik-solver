@@ -1,6 +1,7 @@
-import { Check, LoaderCircle, Pause, Play, RotateCcw, Shuffle, SkipBack, SkipForward } from 'lucide-react'
+import { ArrowRight, Check, LoaderCircle, Pause, Play, RotateCcw, RotateCw, Shuffle, SkipBack, SkipForward } from 'lucide-react'
 import type { CSSProperties } from 'react'
 import { colorCycle, faces, stickersPerFace } from './cube/geometry'
+import { cornerCount } from './cube/puzzle'
 import type { useCubePlayback } from './cube/useCubePlayback'
 import { turnNotation } from './cube/turn'
 
@@ -10,18 +11,22 @@ interface SolverRailProps {
 }
 
 export function SolverRail({ controls, ready }: SolverRailProps) {
-  const { edited, validation, canSolve, playback, pending, error, startScramble, startSolve, step, seek, togglePlayback } = controls
+  const { edited, validation, canSolve, playback, settlement, pending, error, startScramble, startSolve, step, seek, togglePlayback,
+    cornerRepair, checkedCorners, canFindCorner, startCornerSearch, cancelCornerTwist, applyCornerTwist } = controls
   const moveCount = playback ? playback.frames.length - 1 : 0
   const complete = playback?.index === moveCount
   const move = playback?.frames[playback.index].move
   const animation = playback?.animation
-  const turning = !!animation && animation.startedAt !== null
+  const turning = !!settlement || (!!animation && animation.startedAt !== null)
   const running = playback?.playing || turning
-  const solved = validation.status === 'solved' && !animation
+  const solved = validation.status === 'solved' && !animation && !settlement
   const moveLabel = move ? turnNotation(move) : 'Start'
-  const canStep = ready && !pending
+  const canStep = ready && !pending && !settlement
+  const showCornerSearch = validation.status === 'invalid' && validation.cornerCorrection !== undefined && !cornerRepair
   const stateLabel = pending === 'scramble' ? 'Scrambling…'
     : pending === 'solve' ? 'Finding solution…'
+    : pending === 'corner' ? `Checking ${checkedCorners}/${cornerCount} corners…`
+    : cornerRepair ? 'Twist preview'
     : validation.status === 'invalid' ? 'Invalid cube'
     : solved ? 'Solved'
     : playback?.playing ? 'Playing'
@@ -34,7 +39,7 @@ export function SolverRail({ controls, ready }: SolverRailProps) {
       <div className="solver-toolbar">
         <div className="solver-heading">
           <h2 id="solver-title">Solver</h2>
-          <span className="puzzle-status" data-solved={solved && !pending} data-invalid={validation.status === 'invalid' && !pending} role="status">
+          <span className="puzzle-status" data-solved={solved && !pending} data-invalid={validation.status === 'invalid' && !pending && !cornerRepair} role="status">
             {pending ? <LoaderCircle className="spinner" size={13} aria-hidden="true" />
               : solved ? <Check size={13} aria-hidden="true" /> : null}
             {stateLabel}
@@ -68,6 +73,41 @@ export function SolverRail({ controls, ready }: SolverRailProps) {
           </button>
         </div>
       </div>
+
+      {showCornerSearch && (
+        <div className="corner-tools corner-actions">
+          <button className="action-button primary-button" type="button" onClick={startCornerSearch} disabled={!canFindCorner}>
+            <RotateCw size={15} aria-hidden="true" />Find Corner Twist
+          </button>
+          {pending === 'corner' && <button className="action-button" type="button" onClick={cancelCornerTwist}>Cancel</button>}
+        </div>
+      )}
+
+      {cornerRepair && (
+        <section className="corner-tools corner-preview" aria-labelledby="corner-preview-title">
+          <div className="corner-summary">
+            <h3 id="corner-preview-title">{cornerRepair.corner} corner</h3>
+            <p className="corner-direction">
+              {cornerRepair.direction === 'clockwise' ? <RotateCw size={15} aria-hidden="true" /> : <RotateCcw size={15} aria-hidden="true" />}
+              <strong>{cornerRepair.direction === 'clockwise' ? 'Clockwise' : 'Counterclockwise'}</strong>
+              <span>viewed from outside the corner</span>
+            </p>
+            <p>{cornerRepair.frames.length === 1 ? 'Solves the cube' : `${cornerRepair.frames.length - 1} ${cornerRepair.frames.length === 2 ? 'move' : 'moves'} remaining`} · {cornerCount} corners checked</p>
+          </div>
+          <ul className="corner-destinations" aria-label="Sticker moves">
+            {cornerRepair.destinations.map(({ color, from, to }) => (
+              <li key={from} aria-label={`${faces[color].colorName} moves from ${from} to ${to}`}>
+                <span className="sticker-swatch" style={{ backgroundColor: faces[color].color }} aria-hidden="true" />
+                {from}<ArrowRight size={12} aria-hidden="true" />{to}
+              </li>
+            ))}
+          </ul>
+          <div className="corner-actions">
+            <button className="action-button" type="button" onClick={cancelCornerTwist}>Cancel</button>
+            <button className="action-button primary-button" type="button" onClick={applyCornerTwist} disabled={!ready}>Apply twist</button>
+          </div>
+        </section>
+      )}
 
       {playback && (
         <div className="solution-playback">

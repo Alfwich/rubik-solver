@@ -2,11 +2,15 @@ import { Box, LoaderCircle } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { PointerEvent } from 'react'
 import { solvedStickers } from './cube/geometry'
+import type { Vec3 } from './cube/geometry'
+import { chooseLayerDrag, dragLayer } from './cube/layerDrag'
+import type { LayerDrag } from './cube/layerDrag'
 import { createCubeRenderer, WebGpuUnavailableError } from './cube/renderer'
-import type { CubeRenderer } from './cube/renderer'
-import { initialRotation, rotateInView } from './cube/rotation'
-import { turnElapsed } from './cube/turn'
-import type { TurnAnimation } from './cube/turn'
+import type { CubePick, CubeRenderer } from './cube/renderer'
+import { initialRotation, rotateInView, viewFromCorner } from './cube/rotation'
+import type { Quaternion } from './cube/rotation'
+import { easeTurn, turnElapsed } from './cube/turn'
+import type { LayerPose, TurnAnimation, TurnSettlement } from './cube/turn'
 import { useCubePlayback } from './cube/useCubePlayback'
 import { SolverRail } from './SolverRail'
 
@@ -19,28 +23,59 @@ const statusLabels: Record<Status, string> = {
   failed: 'WebGPU interrupted',
 }
 
-const dragThreshold = 4
+const dragThreshold = 6
+
+interface CubePointer {
+  id: number
+  x: number
+  y: number
+  hit: CubePick | null
+  layer?: LayerDrag
+  dragging: boolean
+}
 
 function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const rendererRef = useRef<CubeRenderer | null>(null)
   const rotation = useRef(initialRotation)
-  const renderState = useRef<{ stickers: Uint8Array; animation: TurnAnimation | null }>({
+  const prePreviewView = useRef<Quaternion | null>(null)
+  const renderState = useRef<{
+    stickers: Uint8Array; animation: TurnAnimation | null; settlement: TurnSettlement | null
+    highlight?: Vec3
+  }>({
     stickers: solvedStickers,
     animation: null,
+    settlement: null,
   })
+  const dragPose = useRef<LayerPose | null>(null)
   const requestDraw = useRef<(() => void) | null>(null)
-  const pointer = useRef<{ id: number; x: number; y: number; dragging: boolean } | null>(null)
+  const pointer = useRef<CubePointer | null>(null)
   const [status, setStatus] = useState<Status>('loading')
   const [dragging, setDragging] = useState(false)
   const playback = useCubePlayback(status === 'ready')
-  const { finishTurn, stickers } = playback
+  const { canEdit, finishTurn, finishSettlement, settlement, stickers, cornerRepair } = playback
   const animation = playback.playback?.animation ?? null
 
   useLayoutEffect(() => {
-    renderState.current = { stickers, animation }
+    const previewStickers = cornerRepair?.frames[0].stickers ?? stickers
+    if (cornerRepair && !prePreviewView.current) {
+      prePreviewView.current = rotation.current
+      rotation.current = viewFromCorner(cornerRepair.center)
+    } else if (!cornerRepair && prePreviewView.current) {
+      if (renderState.current.stickers !== stickers) rotation.current = prePreviewView.current
+      prePreviewView.current = null
+    }
+
+    if (!canEdit || renderState.current.stickers !== previewStickers) {
+      dragPose.current = null
+      if (pointer.current?.hit) {
+        pointer.current = null
+        setDragging(false)
+      }
+    }
+    renderState.current = { stickers: previewStickers, animation, settlement, highlight: cornerRepair?.center }
     requestDraw.current?.()
-  }, [stickers, animation])
+  }, [canEdit, stickers, animation, settlement, cornerRepair])
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -54,6 +89,7 @@ function App() {
       console.error('Cube rendering failed:', detail)
       stopDrawing?.()
       pointer.current = null
+      dragPose.current = null
       setDragging(false)
       setStatus('failed')
     }
@@ -70,17 +106,28 @@ function App() {
         frame = requestAnimationFrame((now) => {
           frame = null
           try {
-            const { stickers, animation } = renderState.current
+            const { stickers, animation, settlement, highlight } = renderState.current
+            if (settlement) {
+              const progress = Math.min(1, Math.max(0, (now - settlement.startedAt) / settlement.duration))
+              const { fromAngle, target } = settlement
+              renderer.draw(rotation.current, stickers, {
+                ...target,
+                angle: fromAngle + (target.angle - fromAngle) * easeTurn(progress),
+              })
+              if (progress < 1) schedule()
+              else finishSettlement(settlement)
+              return
+            }
+
             if (!animation) {
-              renderer.draw(rotation.current, stickers)
+              renderer.draw(rotation.current, stickers, dragPose.current ?? undefined, highlight)
               return
             }
 
             const progress = turnElapsed(animation, now) / animation.duration
-            const eased = progress * progress * (3 - 2 * progress)
             renderer.draw(rotation.current, stickers, {
               axis: animation.turn.axis,
-              angle: animation.turn.angle * eased,
+              angle: animation.turn.angle * easeTurn(progress),
             })
 
             if (animation.startedAt !== null) {
@@ -119,13 +166,19 @@ function App() {
       lifetime.abort()
       stopDrawing?.()
     }
-  }, [finishTurn])
+  }, [finishSettlement, finishTurn])
 
   function startDrag(event: PointerEvent<HTMLCanvasElement>) {
     if (status !== 'ready' || event.pointerType !== 'mouse' || event.button !== 0 || pointer.current) return
 
     event.currentTarget.setPointerCapture(event.pointerId)
-    pointer.current = { id: event.pointerId, x: event.clientX, y: event.clientY, dragging: false }
+    pointer.current = {
+      id: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      hit: rendererRef.current?.pick(event.clientX, event.clientY) ?? null,
+      dragging: false,
+    }
   }
 
   function drag(event: PointerEvent<HTMLCanvasElement>) {
@@ -137,8 +190,18 @@ function App() {
     if (!active.dragging) {
       if (Math.hypot(dx, dy) < dragThreshold) return
       active.dragging = true
+      if (active.hit && canEdit) active.layer = chooseLayerDrag(active.hit.drags, dx, dy)
       setDragging(true)
     }
+
+    if (active.hit) {
+      if (canEdit && active.layer) {
+        dragPose.current = dragLayer(active.layer, dx, dy)
+        requestDraw.current?.()
+      }
+      return
+    }
+
     const sensitivity = 3.5 / Math.min(event.currentTarget.clientWidth, event.currentTarget.clientHeight)
     rotation.current = rotateInView(rotation.current, dx * sensitivity, dy * sensitivity)
     active.x = event.clientX
@@ -149,17 +212,26 @@ function App() {
   function endDrag(event: PointerEvent<HTMLCanvasElement>) {
     if (pointer.current?.id !== event.pointerId) return
     pointer.current = null
+    if (dragPose.current) {
+      dragPose.current = null
+      requestDraw.current?.()
+    }
     setDragging(false)
   }
 
   function releasePointer(event: PointerEvent<HTMLCanvasElement>) {
     const active = pointer.current
     if (active?.id !== event.pointerId) return
+    const pose = dragPose.current
     endDrag(event)
-    if (active.dragging || !playback.canEdit
-      || Math.hypot(event.clientX - active.x, event.clientY - active.y) >= dragThreshold) return
+    if (!canEdit) return
+    if (active.dragging) {
+      if (pose) playback.settleLayer(pose)
+      return
+    }
+    if (Math.hypot(event.clientX - active.x, event.clientY - active.y) >= dragThreshold) return
 
-    const sticker = rendererRef.current?.pickSticker(event.clientX, event.clientY)
+    const sticker = active.hit?.sticker
     if (sticker != null) playback.cycleSticker(sticker)
   }
 
@@ -187,7 +259,7 @@ function App() {
               ref={canvasRef}
               className={dragging ? 'cube-canvas is-dragging' : 'cube-canvas'}
               aria-label="Interactive 3 × 3 Rubik’s Cube"
-              aria-describedby={playback.canEdit ? 'sticker-help' : undefined}
+              aria-describedby={status === 'ready' ? 'cube-help' : undefined}
               aria-hidden={status !== 'ready'}
               onPointerDown={startDrag}
               onPointerMove={drag}
@@ -196,7 +268,13 @@ function App() {
               onLostPointerCapture={endDrag}
             />
             <h2 className="viewport-label" id="viewport-title"><Box size={17} aria-hidden="true" />3D view</h2>
-            {playback.canEdit && <p className="viewport-hint" id="sticker-help">Click a sticker to change its color.</p>}
+            {status === 'ready' && (
+              <p className="viewport-hint" id="cube-help">
+                {cornerRepair ? 'Preview only. The purple outline marks the corner to twist. '
+                  : canEdit && 'Click a sticker to recolor. Drag a row or column to twist. '}
+                Drag the background to rotate the view.
+              </p>
+            )}
 
             {status !== 'ready' && (
               <div className="viewport-message">

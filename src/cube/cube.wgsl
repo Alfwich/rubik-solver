@@ -4,6 +4,8 @@ struct View {
   layerCosSin: vec2f,
   layerAxis: vec3f,
   cameraDistance: f32,
+  layerDepth: f32,
+  highlightCorner: vec3f,
 }
 
 struct VertexOutput {
@@ -11,6 +13,7 @@ struct VertexOutput {
   @location(0) normal: vec3f,
   @location(1) color: vec4f,
   @location(2) position: vec3f,
+  @location(3) @interpolate(flat) highlighted: f32,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -36,7 +39,8 @@ fn rotateLayer(vector: vec3f) -> vec3f {
 ) -> VertexOutput {
   var localPosition = position;
   var localNormal = normal;
-  if dot(cubieCenter, view.layerAxis) > 0.5 {
+  if dot(view.layerAxis, view.layerAxis) > 0.5 && dot(cubieCenter, cubieCenter) > 0.5
+    && abs(dot(cubieCenter, view.layerAxis) - view.layerDepth) < 0.5 {
     localPosition = rotateLayer(position);
     localNormal = rotateLayer(normal);
   }
@@ -44,7 +48,9 @@ fn rotateLayer(vector: vec3f) -> vec3f {
   let depth = view.cameraDistance - rotated.z;
   // Map distances of 1–24 units to WebGPU’s 0–1 depth range.
   let clip = vec4f(rotated.xy * view.scale, (depth - 1.0) * (24.0 / 23.0), depth);
-  return VertexOutput(clip, rotate(localNormal), materials[u32(material)], rotated);
+  let matchesCorner = dot(view.highlightCorner, view.highlightCorner) > 0.5
+    && distance(cubieCenter, view.highlightCorner) < 0.5;
+  return VertexOutput(clip, rotate(localNormal), materials[u32(material)], rotated, select(0.0, 1.0, matchesCorner));
 }
 
 @fragment fn fragmentMain(input: VertexOutput) -> @location(0) vec4f {
@@ -56,7 +62,8 @@ fn rotateLayer(vector: vec3f) -> vec3f {
   let diffuse = 0.57 + 0.39 * max(dot(normal, key), 0.0) + 0.13 * max(dot(normal, fill), 0.0);
   let gloss = pow(max(dot(normal, halfway), 0.0), mix(20.0, 38.0, input.color.a));
   let sheen = gloss * mix(0.044, 0.075, input.color.a);
-  let linear = input.color.rgb * diffuse + vec3f(sheen);
+  let baseColor = mix(input.color.rgb, vec3f(0.43, 0.21, 0.96), input.highlighted * (1.0 - input.color.a));
+  let linear = baseColor * diffuse + vec3f(sheen);
   let srgb = select(1.055 * pow(linear, vec3f(1.0 / 2.4)) - 0.055, linear * 12.92, linear < vec3f(0.0031308));
   return vec4f(srgb, 1.0);
 }

@@ -1,14 +1,22 @@
 import shaderCode from './cube.wgsl?raw'
 import { buildCubeGeometry, buildCubeMaterials, firstStickerMaterial, floatsPerVertex, stickerPalette } from './geometry'
-import { intersectSticker } from './picking'
-import { viewToCube } from './rotation'
+import type { Vec3 } from './geometry'
+import { getLayerDrags } from './layerDrag'
+import type { LayerDrag } from './layerDrag'
+import { intersectCube } from './picking'
+import { rotateVector, viewToCube } from './rotation'
 import type { Quaternion } from './rotation'
 import type { LayerPose } from './turn'
 
 export interface CubeRenderer {
-  draw: (rotation: Quaternion, stickers: Uint8Array, layer?: LayerPose) => void
-  pickSticker: (clientX: number, clientY: number) => number | null
+  draw: (rotation: Quaternion, stickers: Uint8Array, layer?: LayerPose, highlight?: Vec3) => void
+  pick: (clientX: number, clientY: number) => CubePick | null
   destroy: () => void
+}
+
+export interface CubePick {
+  sticker: number | null
+  drags: LayerDrag[]
 }
 
 export class WebGpuUnavailableError extends Error {}
@@ -66,7 +74,7 @@ export async function createCubeRenderer(
     })
     device.queue.writeBuffer(vertices, 0, geometry)
 
-    const uniforms = new Float32Array(12)
+    const uniforms = new Float32Array(20)
     uniforms[11] = cameraDistance
     const viewBuffer = device.createBuffer({
       label: 'Cube orientation and projection',
@@ -93,6 +101,7 @@ export async function createCubeRenderer(
 
     let targets: { color: GPUTexture; depth: GPUTexture } | undefined
     let drawnStickers: Uint8Array | undefined
+    let drawnLayer: LayerPose | undefined
     let destroyed = false
 
     void device.lost.then((info) => {
@@ -108,7 +117,7 @@ export async function createCubeRenderer(
     }
 
     return {
-      draw(rotation, stickers, layer) {
+      draw(rotation, stickers, layer, highlight) {
         if (destroyed || !canvas.clientWidth || !canvas.clientHeight) return
 
         const maxSize = device.limits.maxTextureDimension2D
@@ -135,6 +144,9 @@ export async function createCubeRenderer(
         uniforms[6] = Math.cos(layer?.angle ?? 0)
         uniforms[7] = Math.sin(layer?.angle ?? 0)
         uniforms.set(layer?.axis ?? stationaryAxis, 8)
+        uniforms[12] = layer?.layer ?? 1
+        uniforms.set(highlight ?? stationaryAxis, 16)
+        drawnLayer = layer
         device.queue.writeBuffer(viewBuffer, 0, uniforms)
 
         if (drawnStickers !== stickers) {
@@ -166,7 +178,7 @@ export async function createCubeRenderer(
         pass.end()
         device.queue.submit([encoder.finish()])
       },
-      pickSticker(clientX, clientY) {
+      pick(clientX, clientY) {
         const { left, top, width, height } = canvas.getBoundingClientRect()
         const x = (clientX - left) / width
         const y = (clientY - top) / height
@@ -175,7 +187,17 @@ export async function createCubeRenderer(
         const rotation: Quaternion = [uniforms[0], uniforms[1], uniforms[2], uniforms[3]]
         const origin = viewToCube([0, 0, cameraDistance], rotation)
         const direction = viewToCube([(2 * x - 1) / uniforms[4], (1 - 2 * y) / uniforms[5], -1], rotation)
-        return intersectSticker(geometry, origin, direction)
+        const hit = intersectCube(geometry, origin, direction, drawnLayer)
+        if (!hit) return null
+        if (drawnLayer) return { sticker: null, drags: [] }
+
+        function project(point: Vec3): [number, number] {
+          const [vx, vy, vz] = rotateVector(point, rotation)
+          const depth = cameraDistance - vz
+          return [vx * uniforms[4] * width / (2 * depth), -vy * uniforms[5] * height / (2 * depth)]
+        }
+
+        return { sticker: hit.sticker, drags: getLayerDrags(hit, project) }
       },
       destroy() {
         if (destroyed) return
