@@ -1,3 +1,5 @@
+import type { Vec3 } from './geometry'
+
 export type Quaternion = readonly [number, number, number, number]
 
 function multiply(a: Quaternion, b: Quaternion): Quaternion {
@@ -9,6 +11,12 @@ function multiply(a: Quaternion, b: Quaternion): Quaternion {
     aw * bz + ax * by - ay * bx + az * bw,
     aw * bw - ax * bx - ay * by - az * bz,
   ]
+}
+
+export function viewToCube([x, y, z]: Vec3, rotation: Quaternion): Vec3 {
+  const [rx, ry, rz, rw] = rotation
+  const [cx, cy, cz] = multiply(multiply([-rx, -ry, -rz, rw], [x, y, z, 0]), rotation)
+  return [cx, cy, cz]
 }
 
 const yaw = -34 * Math.PI / 180

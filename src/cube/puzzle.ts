@@ -1,14 +1,16 @@
-import type { KPattern } from 'cubing/kpuzzle'
-import { faces, solvedStickers, stickerIndex } from './geometry'
+import type { KPattern, KPatternOrbitData } from 'cubing/kpuzzle'
+import { faces, solvedStickers, stickerIndex, stickersPerFace } from './geometry'
+import type { FaceTurn } from './turn'
 
 // cubing.js uses Reid order for edges and corners and U, L, F, R, B, D for centers.
-const orbitLayouts = Object.entries({
+const pieceNames = {
   EDGES: ['UF', 'UR', 'UB', 'UL', 'DF', 'DR', 'DB', 'DL', 'FR', 'FL', 'BR', 'BL'],
   CORNERS: ['UFR', 'URB', 'UBL', 'ULF', 'DRF', 'DFL', 'DLB', 'DBR'],
   CENTERS: ['U', 'L', 'F', 'R', 'B', 'D'],
-}).map(([name, pieces]) => ({
-  name,
-  pieces: pieces.map((piece) => {
+}
+
+function createOrbitLayout(pieces: string[]) {
+  return pieces.map((piece) => {
     const colors = [...piece].map((letter) => faces.findIndex((face) => face.letter === letter))
     const center: [number, number, number] = [0, 0, 0]
     for (const color of colors) {
@@ -18,35 +20,105 @@ const orbitLayouts = Object.entries({
       center[2] += z
     }
     return { colors, slots: colors.map((face) => stickerIndex(face, center)) }
-  }),
-}))
+  })
+}
 
-export function getStickerColors(pattern: KPattern) {
+const orbitLayouts = {
+  EDGES: createOrbitLayout(pieceNames.EDGES),
+  CORNERS: createOrbitLayout(pieceNames.CORNERS),
+  CENTERS: createOrbitLayout(pieceNames.CENTERS),
+}
+
+export function getStickerColors(pattern: KPattern, centerColors?: number[]) {
   const stickers = new Uint8Array(solvedStickers.length)
-  for (const { name, pieces } of orbitLayouts) {
+  for (const [name, pieces] of Object.entries(orbitLayouts)) {
     const orbit = pattern.patternData[name]
     pieces.forEach(({ slots }, position) => {
       const { colors } = pieces[orbit.pieces[position]]
       const orientation = orbit.orientation[position]
       slots.forEach((slot, index) => {
-        stickers[slot] = colors[(index + orientation) % colors.length]
+        const color = colors[(index + orientation) % colors.length]
+        stickers[slot] = centerColors?.[color] ?? color
       })
     })
   }
   return stickers
 }
 
-export interface Scramble {
-  pattern: KPattern
-  stickers: Uint8Array
+interface SolvableCube {
+  status: 'solvable'
+  counts: number[]
+  centerColors: number[]
+  orbits: { EDGES: KPatternOrbitData; CORNERS: KPatternOrbitData }
+}
+
+type CubeValidation = SolvableCube
+  | { status: 'solved'; counts: number[] }
+  | { status: 'invalid'; counts: number[]; reason: string }
+
+function readOrbit(layout: ReturnType<typeof createOrbitLayout>, stickers: Uint8Array): KPatternOrbitData | null {
+  const pieces: number[] = []
+  const orientation: number[] = []
+  for (const { slots } of layout) {
+    const colors = slots.map((slot) => stickers[slot])
+    const piece = layout.findIndex(({ colors: candidate }) => {
+      const offset = candidate.indexOf(colors[0])
+      return offset >= 0 && colors.every((color, index) => color === candidate[(index + offset) % colors.length])
+    })
+    if (piece < 0 || pieces.includes(piece)) return null
+    pieces.push(piece)
+    orientation.push(layout[piece].colors.indexOf(colors[0]))
+  }
+  return { pieces, orientation }
+}
+
+function permutationParity(pieces: number[]) {
+  let parity = 0
+  for (let i = 1; i < pieces.length; i++) {
+    for (let j = 0; j < i; j++) {
+      if (pieces[j] > pieces[i]) parity ^= 1
+    }
+  }
+  return parity
+}
+
+export function validateStickers(stickers: Uint8Array): CubeValidation {
+  const counts = faces.map(() => 0)
+  for (const color of stickers) counts[color]++
+  if (counts.some((count) => count !== stickersPerFace)) {
+    return { status: 'invalid', counts, reason: 'Each color needs exactly 9 stickers.' }
+  }
+
+  // The center stickers define the color that belongs on each solved face.
+  const centerColors = faces.map((face, index) => stickers[stickerIndex(index, face.normal)])
+  if (new Set(centerColors).size !== faces.length) {
+    return { status: 'invalid', counts, reason: 'Use a different color for each center sticker.' }
+  }
+  const normalized = stickers.map((color) => centerColors.indexOf(color))
+  if (normalized.every((color, index) => color === solvedStickers[index])) {
+    return { status: 'solved', counts }
+  }
+
+  const EDGES = readOrbit(orbitLayouts.EDGES, normalized)
+  const CORNERS = readOrbit(orbitLayouts.CORNERS, normalized)
+  if (!EDGES || !CORNERS) {
+    return { status: 'invalid', counts, reason: 'Check the color combinations on the edge and corner pieces.' }
+  }
+
+  const edgeFlips = EDGES.orientation.reduce((sum, value) => sum + value, 0)
+  const cornerTwists = CORNERS.orientation.reduce((sum, value) => sum + value, 0)
+  if (edgeFlips % 2 || cornerTwists % 3 || permutationParity(EDGES.pieces) !== permutationParity(CORNERS.pieces)) {
+    return { status: 'invalid', counts, reason: 'This arrangement cannot be reached with legal cube turns.' }
+  }
+  return { status: 'solvable', counts, centerColors, orbits: { EDGES, CORNERS } }
 }
 
 export interface SolutionFrame {
-  move: string | null
+  move: FaceTurn | null
   stickers: Uint8Array
 }
 
-export async function scrambleCube(): Promise<Scramble> {
+export async function scrambleCube() {
   const { cube3x3x3 } = await import('cubing/puzzles')
   const solved = (await cube3x3x3.kpuzzle()).defaultPattern()
   const suffixes = ['', "'", '2']
@@ -63,21 +135,35 @@ export async function scrambleCube(): Promise<Scramble> {
     pattern = solved.applyAlg(moves.join(' '))
   } while (pattern.isIdentical(solved))
 
-  return { pattern, stickers: getStickerColors(pattern) }
+  return getStickerColors(pattern)
 }
 
-export async function solveCube(scramble: Scramble) {
-  const { experimentalSolve3x3x3IgnoringCenters } = await import('cubing/search')
-  const solution = await experimentalSolve3x3x3IgnoringCenters(scramble.pattern)
-  const frames: SolutionFrame[] = [{ move: null, stickers: scramble.stickers }]
-  let pattern = scramble.pattern
+export async function solveCube(stickers: Uint8Array, validation: SolvableCube) {
+  const [{ KPattern }, { cube3x3x3 }, { experimentalSolve3x3x3IgnoringCenters }] = await Promise.all([
+    import('cubing/kpuzzle'), import('cubing/puzzles'), import('cubing/search'),
+  ])
+  const kpuzzle = await cube3x3x3.kpuzzle()
+  const solved = kpuzzle.defaultPattern()
+  let pattern = new KPattern(kpuzzle, { ...solved.patternData, ...validation.orbits })
+  const solution = await experimentalSolve3x3x3IgnoringCenters(pattern)
+  const frames: SolutionFrame[] = [{ move: null, stickers }]
 
   for (const move of solution.experimentalLeafMoves()) {
+    const faceName = move.quantum.toString()
+    const face = faces.find(({ letter }) => letter === faceName)
+    if (!face || ![1, 2].includes(Math.abs(move.amount))) {
+      throw new Error(`Unsupported face turn: ${move}`)
+    }
+
     pattern = pattern.applyMove(move)
-    frames.push({ move: move.toString(), stickers: getStickerColors(pattern) })
+    // Cube notation measures clockwise from outside the face, opposite to the right-hand rule.
+    frames.push({
+      move: { face: face.letter, axis: face.normal, angle: -move.amount * Math.PI / 2 },
+      stickers: getStickerColors(pattern, validation.centerColors),
+    })
   }
 
-  if (frames.length === 1 || !pattern.isIdentical(pattern.kpuzzle.defaultPattern())) {
+  if (frames.length === 1 || !pattern.isIdentical(solved)) {
     throw new Error('The solution did not reach the solved cube.')
   }
   return frames

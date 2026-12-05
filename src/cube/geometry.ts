@@ -2,7 +2,6 @@ export type Vec3 = readonly [number, number, number]
 
 interface Face {
   letter: string
-  name: string
   color: string
   colorName: string
   normal: Vec3
@@ -11,13 +10,16 @@ interface Face {
 }
 
 export const faces: readonly Face[] = [
-  { letter: 'U', name: 'Up', color: '#F6F6F2', colorName: 'White', normal: [0, 1, 0], right: [1, 0, 0], up: [0, 0, -1] },
-  { letter: 'D', name: 'Down', color: '#FFCB2E', colorName: 'Yellow', normal: [0, -1, 0], right: [1, 0, 0], up: [0, 0, 1] },
-  { letter: 'F', name: 'Front', color: '#19BA78', colorName: 'Green', normal: [0, 0, 1], right: [1, 0, 0], up: [0, 1, 0] },
-  { letter: 'B', name: 'Back', color: '#3987F8', colorName: 'Blue', normal: [0, 0, -1], right: [-1, 0, 0], up: [0, 1, 0] },
-  { letter: 'L', name: 'Left', color: '#FF8735', colorName: 'Orange', normal: [-1, 0, 0], right: [0, 0, 1], up: [0, 1, 0] },
-  { letter: 'R', name: 'Right', color: '#F24953', colorName: 'Red', normal: [1, 0, 0], right: [0, 0, -1], up: [0, 1, 0] },
+  { letter: 'U', color: '#F6F6F2', colorName: 'White', normal: [0, 1, 0], right: [1, 0, 0], up: [0, 0, -1] },
+  { letter: 'D', color: '#FFCB2E', colorName: 'Yellow', normal: [0, -1, 0], right: [1, 0, 0], up: [0, 0, 1] },
+  { letter: 'F', color: '#19BA78', colorName: 'Green', normal: [0, 0, 1], right: [1, 0, 0], up: [0, 1, 0] },
+  { letter: 'B', color: '#3987F8', colorName: 'Blue', normal: [0, 0, -1], right: [-1, 0, 0], up: [0, 1, 0] },
+  { letter: 'L', color: '#FF8735', colorName: 'Orange', normal: [-1, 0, 0], right: [0, 0, 1], up: [0, 1, 0] },
+  { letter: 'R', color: '#F24953', colorName: 'Red', normal: [1, 0, 0], right: [0, 0, -1], up: [0, 1, 0] },
 ]
+
+export const colorCycle: readonly number[] = [0, 5, 4, 1, 2, 3]
+export const stickersPerFace = 9
 
 const half = 0.475
 const radius = 0.065
@@ -28,14 +30,16 @@ const plasticMaterial = 0
 const coreMaterial = 1
 
 export const firstStickerMaterial = 2
-export const solvedStickers = Uint8Array.from({ length: faces.length * 9 }, (_, index) => Math.floor(index / 9))
+export const solvedStickers = Uint8Array.from(
+  { length: faces.length * stickersPerFace }, (_, index) => Math.floor(index / stickersPerFace),
+)
 
 export function stickerIndex(faceIndex: number, center: Vec3) {
   const { right, up } = faces[faceIndex]
   const [x, y, z] = center
   const col = 1 + x * right[0] + y * right[1] + z * right[2]
   const row = 1 - (x * up[0] + y * up[1] + z * up[2])
-  return faceIndex * 9 + row * 3 + col
+  return faceIndex * stickersPerFace + row * 3 + col
 }
 
 function linearColor(hex: string): Vec3 {
@@ -106,7 +110,7 @@ function stickerRing(face: Face, size: number, depth: number, slope: number) {
   )
 }
 
-export const floatsPerVertex = 7
+export const floatsPerVertex = 10
 
 export function buildCubeGeometry() {
   const data: number[] = []
@@ -121,12 +125,12 @@ export function buildCubeGeometry() {
 
   function addVertex(vertex: Vertex, center: Vec3, material: number) {
     const [x, y, z] = vertex.position
-    data.push(x + center[0], y + center[1], z + center[2], ...vertex.normal, material)
+    data.push(x + center[0], y + center[1], z + center[2], ...vertex.normal, material, ...center)
   }
 
   for (const { face } of panels) {
-    // The recessed core covers the gaps between the cubies.
-    const extent = 1.4
+    // Keep the stationary core inside the sweep of every turning layer.
+    const extent = 1
     for (const [x, y] of [[-extent, -extent], [extent, -extent], [extent, extent],
       [-extent, -extent], [extent, extent], [-extent, extent]]) {
       addVertex({ position: facePoint(face, x, y, extent), normal: face.normal }, [0, 0, 0], coreMaterial)

@@ -1,9 +1,13 @@
 import shaderCode from './cube.wgsl?raw'
 import { buildCubeGeometry, buildCubeMaterials, firstStickerMaterial, floatsPerVertex, stickerPalette } from './geometry'
+import { intersectSticker } from './picking'
+import { viewToCube } from './rotation'
 import type { Quaternion } from './rotation'
+import type { LayerPose } from './turn'
 
-interface CubeRenderer {
-  draw: (rotation: Quaternion, stickers: Uint8Array) => void
+export interface CubeRenderer {
+  draw: (rotation: Quaternion, stickers: Uint8Array, layer?: LayerPose) => void
+  pickSticker: (clientX: number, clientY: number) => number | null
   destroy: () => void
 }
 
@@ -11,6 +15,8 @@ export class WebGpuUnavailableError extends Error {}
 
 const sampleCount = 4
 const depthFormat = 'depth24plus'
+const stationaryAxis = [0, 0, 0] as const
+const cameraDistance = 10
 
 export async function createCubeRenderer(
   canvas: HTMLCanvasElement,
@@ -40,6 +46,7 @@ export async function createCubeRenderer(
             { shaderLocation: 0, offset: 0, format: 'float32x3' },
             { shaderLocation: 1, offset: 12, format: 'float32x3' },
             { shaderLocation: 2, offset: 24, format: 'float32' },
+            { shaderLocation: 3, offset: 28, format: 'float32x3' },
           ],
         }],
       },
@@ -59,8 +66,8 @@ export async function createCubeRenderer(
     })
     device.queue.writeBuffer(vertices, 0, geometry)
 
-    // A vec4 and a vec2 occupy 32 bytes after uniform alignment padding.
-    const uniforms = new Float32Array(8)
+    const uniforms = new Float32Array(12)
+    uniforms[11] = cameraDistance
     const viewBuffer = device.createBuffer({
       label: 'Cube orientation and projection',
       size: uniforms.byteLength,
@@ -101,7 +108,7 @@ export async function createCubeRenderer(
     }
 
     return {
-      draw(rotation, stickers) {
+      draw(rotation, stickers, layer) {
         if (destroyed || !canvas.clientWidth || !canvas.clientHeight) return
 
         const maxSize = device.limits.maxTextureDimension2D
@@ -125,6 +132,9 @@ export async function createCubeRenderer(
         uniforms.set(rotation)
         uniforms[4] = focalLength / aspect
         uniforms[5] = focalLength
+        uniforms[6] = Math.cos(layer?.angle ?? 0)
+        uniforms[7] = Math.sin(layer?.angle ?? 0)
+        uniforms.set(layer?.axis ?? stationaryAxis, 8)
         device.queue.writeBuffer(viewBuffer, 0, uniforms)
 
         if (drawnStickers !== stickers) {
@@ -155,6 +165,17 @@ export async function createCubeRenderer(
         pass.draw(vertexCount)
         pass.end()
         device.queue.submit([encoder.finish()])
+      },
+      pickSticker(clientX, clientY) {
+        const { left, top, width, height } = canvas.getBoundingClientRect()
+        const x = (clientX - left) / width
+        const y = (clientY - top) / height
+        if (destroyed || !width || !height || x < 0 || x > 1 || y < 0 || y > 1) return null
+
+        const rotation: Quaternion = [uniforms[0], uniforms[1], uniforms[2], uniforms[3]]
+        const origin = viewToCube([0, 0, cameraDistance], rotation)
+        const direction = viewToCube([(2 * x - 1) / uniforms[4], (1 - 2 * y) / uniforms[5], -1], rotation)
+        return intersectSticker(geometry, origin, direction)
       },
       destroy() {
         if (destroyed) return
