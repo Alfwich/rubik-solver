@@ -1,0 +1,47 @@
+struct View {
+  rotation: vec4f,
+  scale: vec2f,
+}
+
+struct VertexOutput {
+  @builtin(position) clip: vec4f,
+  @location(0) normal: vec3f,
+  @location(1) color: vec4f,
+  @location(2) position: vec3f,
+}
+
+@group(0) @binding(0) var<uniform> view: View;
+@group(0) @binding(1) var<uniform> materials: array<vec4f, 56>;
+
+const cameraDistance = 10.0;
+
+fn rotate(vector: vec3f) -> vec3f {
+  let axis = view.rotation.xyz;
+  return vector + 2.0 * cross(axis, cross(axis, vector) + view.rotation.w * vector);
+}
+
+@vertex fn vertexMain(
+  @location(0) position: vec3f,
+  @location(1) normal: vec3f,
+  @location(2) material: f32,
+) -> VertexOutput {
+  let rotated = rotate(position);
+  let depth = cameraDistance - rotated.z;
+  // Map distances of 1–24 units to WebGPU’s 0–1 depth range.
+  let clip = vec4f(rotated.xy * view.scale, (depth - 1.0) * (24.0 / 23.0), depth);
+  return VertexOutput(clip, rotate(normal), materials[u32(material)], rotated);
+}
+
+@fragment fn fragmentMain(input: VertexOutput) -> @location(0) vec4f {
+  let normal = normalize(input.normal);
+  let key = normalize(vec3f(-0.54, 0.83, 0.86));
+  let fill = normalize(vec3f(0.72, -0.3, 0.8));
+  let eye = normalize(vec3f(0.0, 0.0, cameraDistance) - input.position);
+  let halfway = normalize(key + eye);
+  let diffuse = 0.57 + 0.39 * max(dot(normal, key), 0.0) + 0.13 * max(dot(normal, fill), 0.0);
+  let gloss = pow(max(dot(normal, halfway), 0.0), mix(20.0, 38.0, input.color.a));
+  let sheen = gloss * mix(0.044, 0.075, input.color.a);
+  let linear = input.color.rgb * diffuse + vec3f(sheen);
+  let srgb = select(1.055 * pow(linear, vec3f(1.0 / 2.4)) - 0.055, linear * 12.92, linear < vec3f(0.0031308));
+  return vec4f(srgb, 1.0);
+}
